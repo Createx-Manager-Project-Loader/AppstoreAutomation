@@ -132,6 +132,17 @@ if [[ "$RUN_METADATA" == "true" || "$RUN_WHATS_NEW" == "true" || "$RUN_SCREENSHO
   bash "$SCRIPT_DIR/ensure_editable_app_store_version.sh"
 fi
 
+# App info (name + subtitle) идёт ДО metadata: если текущее имя в ASC
+# конфликтует с чужим приложением, Apple запрещает создавать новые локализации
+# версии до тех пор, пока имя не будет обновлено на уникальное.
+if [[ "$RUN_APP_INFO" == "true" ]]; then
+  run_step "Uploading app names and subtitles sequentially..."
+  report_continue_step "App name / subtitle upload" env SKIP_PREPARE=true bash "$SCRIPT_DIR/upload_app_info_sequential.sh"
+else
+  echo "Skipping app info upload (RUN_APP_INFO=false for RUN_MODE=$MODE)."
+  report_merge app_info skipped=true reason=run_app_info_false
+fi
+
 if [[ "$RUN_METADATA" == "true" ]]; then
   if [[ "$RUN_WHATS_NEW" == "true" ]]; then
     run_step "Uploading metadata: subtitle, keywords, description..."
@@ -142,14 +153,6 @@ if [[ "$RUN_METADATA" == "true" ]]; then
 else
   echo "Skipping metadata upload (RUN_METADATA=false for RUN_MODE=$MODE)."
   report_merge metadata_upload skipped=true status=skipped reason=run_metadata_false
-fi
-
-if [[ "$RUN_APP_INFO" == "true" ]]; then
-  run_step "Uploading app names and subtitles sequentially..."
-  report_continue_step "App name / subtitle upload" env SKIP_PREPARE=true bash "$SCRIPT_DIR/upload_app_info_sequential.sh"
-else
-  echo "Skipping app info upload (RUN_APP_INFO=false for RUN_MODE=$MODE)."
-  report_merge app_info skipped=true reason=run_app_info_false
 fi
 
 if [[ "$RUN_SUBSCRIPTIONS" == "true" ]]; then

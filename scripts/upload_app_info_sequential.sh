@@ -111,8 +111,19 @@ if [[ "$APP_INFO_WANT_NAME" == "false" && "$APP_INFO_WANT_SUBTITLE" == "false" ]
   exit 0
 fi
 
+# Основную локаль (en-US) заливаем первой: пока в ASC стоит старое занятое имя,
+# Apple может отклонять создание других локализаций, идущих раньше по алфавиту (например, de-DE).
+ordered_locale_dirs=()
+if [[ -d "$SOURCE_METADATA_DIR/en-US" ]]; then
+  ordered_locale_dirs+=("$SOURCE_METADATA_DIR/en-US")
+fi
 for locale_dir in "$SOURCE_METADATA_DIR"/*; do
   [[ -d "$locale_dir" ]] || continue
+  [[ "$(basename "$locale_dir")" == "en-US" ]] && continue
+  ordered_locale_dirs+=("$locale_dir")
+done
+
+for locale_dir in "${ordered_locale_dirs[@]+"${ordered_locale_dirs[@]}"}"; do
   locale="$(basename "$locale_dir")"
   locale_selected "$locale" || continue
   [[ -f "$locale_dir/name.txt" || -f "$locale_dir/subtitle.txt" ]] || continue
