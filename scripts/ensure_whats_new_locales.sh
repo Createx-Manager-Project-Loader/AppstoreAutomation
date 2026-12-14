@@ -66,9 +66,17 @@ from prepare_metadata import REPO_ROOT, get_release_notes_fallback
 from release_notes import fetch_editable_release_note_locales, fetch_live_release_note_locales
 
 metadata_dir = Path(os.environ.get("METADATA_DIR", str(REPO_ROOT / "metadata")))
-locales = fetch_editable_release_note_locales(REPO_ROOT)
+try:
+    locales = fetch_editable_release_note_locales(REPO_ROOT)
+except Exception as exc:
+    print(f"Editable version locales unavailable ({exc}); falling back to live version.", file=sys.stderr)
+    locales = []
 if not locales:
-    locales = fetch_live_release_note_locales(REPO_ROOT)
+    try:
+        locales = fetch_live_release_note_locales(REPO_ROOT)
+    except Exception as exc:
+        print(f"Live version locales unavailable ({exc}).", file=sys.stderr)
+        locales = []
 
 if not locales and get_release_notes_fallback():
     locales = ["en-US"]

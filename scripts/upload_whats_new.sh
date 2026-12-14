@@ -80,6 +80,12 @@ report_merge whats_new \
 
 log_info "Sequential What's New upload completed: ${#uploaded_locales[@]} / $locale_count locale(s)."
 
+if [[ "$locale_count" -eq 0 ]]; then
+  report_merge whats_new upload_status=failed
+  report_error "No locales prepared for What's New upload (0 / 0)."
+  exit 1
+fi
+
 if [[ "${#failed_locales[@]}" -gt 0 ]]; then
   report_merge whats_new upload_status=partial
   report_warning "What's New upload failed for ${#failed_locales[@]} locale(s): ${failed_locales[*]}"

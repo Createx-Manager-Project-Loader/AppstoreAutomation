@@ -8,6 +8,9 @@ source "$LIB_DIR/upload_continue.sh"
 cd "$REPO_ROOT"
 source "$SCRIPT_DIR/load_account_config.sh"
 
+echo "Ensuring editable App Store version exists..."
+bash "$SCRIPT_DIR/ensure_editable_app_store_version.sh"
+
 metadata_locale_count=0
 for locale_dir in "$METADATA_DIR"/*; do
   [[ -d "$locale_dir" ]] || continue
@@ -22,8 +25,5 @@ fi
 
 echo "Validating What's New inputs..."
 report_continue_step "What's New validation" env WHATS_NEW_VALIDATE_ONLY=true bash "$SCRIPT_DIR/validate_metadata.sh"
-
-echo "Ensuring editable App Store version exists..."
-bash "$SCRIPT_DIR/ensure_editable_app_store_version.sh"
 
 report_continue_step "What's New apply + upload" bash "$SCRIPT_DIR/upload_whats_new.sh"
