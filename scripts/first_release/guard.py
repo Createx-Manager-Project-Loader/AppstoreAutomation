@@ -37,12 +37,15 @@ import os
 import sys
 from pathlib import Path
 
+import yaml
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 sys.path.insert(0, str(SCRIPT_DIR.parent))
 sys.path.insert(0, str(SCRIPT_DIR.parent / "lib"))
 
-from setup_app import Setup  # noqa: E402
+from build_metadata import dig  # noqa: E402
+from setup_app import Problem, Setup  # noqa: E402
 from upload_screenshots_api import (  # noqa: E402
     AppStoreConnectClient,
     find_app,
@@ -81,10 +84,41 @@ def preview(value: str) -> str:
     return text if len(text) <= 40 else text[:37] + "…"
 
 
-def collect(client: AppStoreConnectClient, app_id: str) -> dict:
+def needs_editable_version(listing: dict | None, has_screenshots_url: bool = False) -> bool:
+    """Нужна ли редактируемая версия iOS для данного листинга.
+
+    Для точечных обновлений только подписок (и/или их скриншотов ревью)
+    редактируемая версия приложения не нужна — падать на её поиске или
+    плодить пустой черновик на живом приложении нельзя.
+    """
+    if has_screenshots_url:
+        return True
+    if not isinstance(listing, dict) or not dig(listing, "meta.partial_update"):
+        return True
+    version_sections = (
+        "app_information",
+        "version",
+        "review_info",
+        "demo_account",
+        "pricing",
+        "declarations",
+        "age_rating",
+        "content_rights",
+    )
+    return any(listing.get(key) is not None for key in version_sections)
+
+
+def collect(client: AppStoreConnectClient, app_id: str, require_version: bool = True) -> dict:
     setup = Setup(client, app_id, {})
     info_id = setup.app_info_id()
-    version_id = setup.version_id()
+    version_id: str | None = None
+    if require_version:
+        version_id = setup.version_id()
+    else:
+        try:
+            version_id = setup.version_id()
+        except Problem:
+            version_id = None
 
     snapshot: dict = {"app_id": app_id, "app_info_id": info_id, "version_id": version_id}
 
@@ -103,33 +137,39 @@ def collect(client: AppStoreConnectClient, app_id: str) -> dict:
     snapshot["info_localizations"] = client.get_all(
         f"/appInfos/{info_id}/appInfoLocalizations?limit=200")
 
-    snapshot["version"] = client.request(
-        "GET", f"/appStoreVersions/{version_id}?fields[appStoreVersions]="
-               "versionString,copyright,releaseType,usesIdfa,appStoreState")["data"]
+    if version_id:
+        snapshot["version"] = client.request(
+            "GET", f"/appStoreVersions/{version_id}?fields[appStoreVersions]="
+                   "versionString,copyright,releaseType,usesIdfa,appStoreState")["data"]
 
-    snapshot["version_localizations"] = client.get_all(
-        f"/appStoreVersions/{version_id}/appStoreVersionLocalizations?limit=200")
+        snapshot["version_localizations"] = client.get_all(
+            f"/appStoreVersions/{version_id}/appStoreVersionLocalizations?limit=200")
 
-    try:
-        snapshot["review_detail"] = client.request(
-            "GET", f"/appStoreVersions/{version_id}/appStoreReviewDetail")["data"]
-    except Exception:
-        snapshot["review_detail"] = None
-
-    # Скриншоты: наборы могут существовать пустыми, поэтому считаем сами кадры,
-    # а не наборы. Иначе «скриншоты уже есть» сработало бы на пустышке.
-    shots: dict[str, int] = {}
-    for row in snapshot["version_localizations"]:
-        locale = row["attributes"].get("locale")
         try:
-            payload = client.request(
-                "GET", f"/appStoreVersionLocalizations/{row['id']}"
-                       "/appScreenshotSets?include=appScreenshots&limit=50")
+            snapshot["review_detail"] = client.request(
+                "GET", f"/appStoreVersions/{version_id}/appStoreReviewDetail")["data"]
         except Exception:
-            continue
-        shots[locale] = sum(
-            1 for item in payload.get("included", []) if item["type"] == "appScreenshots")
-    snapshot["screenshot_counts"] = shots
+            snapshot["review_detail"] = None
+
+        # Скриншоты: наборы могут существовать пустыми, поэтому считаем сами кадры,
+        # а не наборы. Иначе «скриншоты уже есть» сработало бы на пустышке.
+        shots: dict[str, int] = {}
+        for row in snapshot["version_localizations"]:
+            locale = row["attributes"].get("locale")
+            try:
+                payload = client.request(
+                    "GET", f"/appStoreVersionLocalizations/{row['id']}"
+                           "/appScreenshotSets?include=appScreenshots&limit=50")
+            except Exception:
+                continue
+            shots[locale] = sum(
+                1 for item in payload.get("included", []) if item["type"] == "appScreenshots")
+        snapshot["screenshot_counts"] = shots
+    else:
+        snapshot["version"] = None
+        snapshot["version_localizations"] = []
+        snapshot["review_detail"] = None
+        snapshot["screenshot_counts"] = {}
 
     return snapshot
 
@@ -161,7 +201,7 @@ def occupied(snapshot: dict, locale: str) -> dict:
             if value:
                 filled["info"][field] = preview(value)
 
-    copyright_value = (snapshot["version"]["attributes"].get("copyright") or "").strip()
+    copyright_value = ((snapshot.get("version") or {}).get("attributes", {}).get("copyright") or "").strip()
     if copyright_value:
         filled["flat"]["copyright.txt"] = preview(copyright_value)
 
@@ -256,7 +296,20 @@ def main() -> int:
                              "унести уже заполненные поля")
     parser.add_argument("--plan", type=Path,
                         help="куда положить решение по скриншотам для run.sh")
+    parser.add_argument("--listing", type=Path,
+                        help="файл листинга: нужен, чтобы понять, требуется ли версия iOS")
     args = parser.parse_args()
+
+    listing = None
+    if args.listing and args.listing.is_file():
+        loaded = yaml.safe_load(args.listing.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            listing = loaded
+
+    require_version = needs_editable_version(
+        listing,
+        has_screenshots_url=bool(os.environ.get("SCREENSHOTS_ZIP_URL", "").strip()),
+    )
 
     client = AppStoreConnectClient(
         key_id=require_env("ASC_KEY_ID"),
@@ -265,7 +318,7 @@ def main() -> int:
     )
     app = find_app(client, require_env("APP_IDENTIFIER"))
 
-    snapshot = collect(client, app["id"])
+    snapshot = collect(client, app["id"], require_version=require_version)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(snapshot, ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"Снимок карточки сохранён: {args.out}")
@@ -282,20 +335,38 @@ def main() -> int:
 
     overwrite = os.environ.get("FIRST_RELEASE_OVERWRITE", "").strip().lower() in (
         "yes", "true", "1")
-    filled = occupied(snapshot, locale)
-    plan = {"locale": locale, "skip_screenshots": False, "skip_deliver": False}
+    explicit_locale = None
+    if args.metadata:
+        opts_path = args.metadata.parent / "deliver_options.json"
+        if opts_path.is_file():
+            try:
+                opts = json.loads(opts_path.read_text(encoding="utf-8"))
+                if opts.get("explicit_locale") and str(opts.get("locale") or "").strip():
+                    explicit_locale = str(opts["locale"]).strip()
+            except Exception:
+                pass
 
-    if args.metadata and args.metadata.exists():
-        moved = move_locale(args.metadata, locale)
+    effective_locale = explicit_locale or locale
+    if explicit_locale and explicit_locale != locale:
+        print(f"Язык выбран явно в консоли: {explicit_locale} (основной в ASC: {locale})")
+
+    filled = occupied(snapshot, effective_locale)
+    plan = {"locale": effective_locale, "skip_screenshots": False, "skip_deliver": False}
+
+    if args.metadata and args.metadata.exists() and not explicit_locale:
+        moved = move_locale(args.metadata, effective_locale)
         if moved:
-            print(f"Раскладка перенесена: {moved} → {locale} "
+            print(f"Раскладка перенесена: {moved} → {effective_locale} "
                   "(в файле листинга был другой язык)")
 
     if overwrite:
         print("Галочка перезаписи выставлена — заливаем поверх всего, "
               f"прежнее содержимое остаётся только в снимке {args.out}")
+        if not args.metadata or not any(args.metadata.rglob("*.txt")):
+            plan["skip_deliver"] = True
+            print("Текстовых полей карточки для deliver нет — шаг deliver пропускается.")
     else:
-        left = prune(args.metadata, locale, filled) if args.metadata else []
+        left = prune(args.metadata, effective_locale, filled) if args.metadata else []
         if filled["screenshots"]:
             plan["skip_screenshots"] = True
             left.append(f"скриншоты: в сторе уже {filled['screenshots']} кадров")

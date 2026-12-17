@@ -96,8 +96,15 @@ if [[ "$MODE" == "whats_new" ]]; then
   exit 0
 fi
 
+RUN_TRANSLATE=false
+if [[ "$PREPARE_ASO" == "true" ]]; then
+  if [[ -z "${ASC_SELECTION:-}" || ",${ASC_SELECTION}," == *",description,"* ]]; then
+    RUN_TRANSLATE=true
+  fi
+fi
+
 TOTAL_STEPS=1
-[[ "$PREPARE_ASO" == "true" ]] && TOTAL_STEPS=$((TOTAL_STEPS + 1))
+[[ "$RUN_TRANSLATE" == "true" ]] && TOTAL_STEPS=$((TOTAL_STEPS + 1))
 [[ "$PREPARE_ASO" == "true" || "$PREPARE_SCREENSHOTS" == "true" ]] && TOTAL_STEPS=$((TOTAL_STEPS + 1))
 [[ "$RUN_METADATA" == "true" ]] && TOTAL_STEPS=$((TOTAL_STEPS + 1))
 [[ "$RUN_APP_INFO" == "true" ]] && TOTAL_STEPS=$((TOTAL_STEPS + 1))
@@ -114,7 +121,7 @@ run_step() {
 
 # Перевод идёт ДО подготовки: он дописывает недостающие описания прямо в
 # таблицу, а подготовка следом скачивает её заново и видит уже полный набор.
-if [[ "$PREPARE_ASO" == "true" ]]; then
+if [[ "$RUN_TRANSLATE" == "true" ]]; then
   run_step "Translating missing descriptions..."
   report_continue_step "Description translation" python3 "$SCRIPT_DIR/translate_descriptions.py"
 fi

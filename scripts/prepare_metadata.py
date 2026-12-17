@@ -175,8 +175,7 @@ def read_user_config():
         return read_yaml_config(CONFIG_YAML)
     if CONFIG_ENV.exists():
         return read_env_config(CONFIG_ENV)
-
-    raise SystemExit(f"Missing config file: {CONFIG_YAML} (recommended) or {CONFIG_ENV}")
+    return {}
 
 
 def expand_release_notes_escapes(text: str) -> str:
@@ -271,7 +270,7 @@ def is_whats_new_only_mode():
 # Каждый ключ в списке — это то, что нужно залить. Automation сам решает, какие
 # скрипты запускать. Отдельного «выбора шагов» нет: галочки и есть план.
 # Пусто/не задано → работаем по старому RUN_MODE (полная обратная совместимость).
-SELECTION_METADATA_FIELDS = {"subtitle", "keywords", "description", "promotional_text"}
+SELECTION_METADATA_FIELDS = {"keywords", "description", "promotional_text"}
 SELECTION_APP_INFO_FIELDS = {"name", "subtitle"}
 
 
@@ -1266,6 +1265,17 @@ def unmatched_screenshot_folders(zip_file):
     return unmatched
 
 
+def device_prefix_for_member(filename: str) -> str:
+    """Путь подпапок устройства до папки локали (например Duo/en-US/01.png → Duo)."""
+    parts = [part for part in Path(filename).parts if part not in ("", ".")]
+    if not parts or parts[0] == "__MACOSX":
+        return ""
+    locale_index = next((index for index, part in enumerate(parts) if locales_for_folder(part)), None)
+    if locale_index is None or locale_index == 0:
+        return ""
+    return "/".join(parts[:locale_index])
+
+
 def screenshot_name_key(relative_path):
     """Порядок кадров по имени, числа — как числа: Screen 2 раньше Screen 10.
 
@@ -1306,7 +1316,11 @@ def prepare_screenshots_from_zip():
     with zipfile.ZipFile(zip_path) as zip_file:
         members = sorted(
             safe_zip_members(zip_file),
-            key=lambda item: (item[1], screenshot_name_key(item[2])),
+            key=lambda item: (
+                item[1],
+                screenshot_name_key(device_prefix_for_member(item[0].filename)),
+                screenshot_name_key(item[2]),
+            ),
         )
         for member, locale, relative_path in members:
             per_locale_counts[locale] = per_locale_counts.get(locale, 0) + 1
@@ -1384,8 +1398,16 @@ def main():
         log_step_done("Prepare metadata and screenshots", 0)
         return
 
-    aso_skipped = not has_aso_source()
-    screenshots_skipped = not has_screenshots_source()
+    plan = resolve_run_plan()
+    selection = read_selection()
+    want_screenshots = bool(plan["prepare_screenshots"] and has_screenshots_source())
+    want_aso = bool(plan["prepare_aso"] and has_aso_source())
+    wants_text_rows = selection is None or bool(
+        selection & (SELECTION_METADATA_FIELDS | SELECTION_APP_INFO_FIELDS)
+    )
+
+    aso_skipped = not want_aso
+    screenshots_skipped = not want_screenshots
     aso_locale_count = 0
     description_locale_count = 0
     screenshot_locale_count = 0
@@ -1394,44 +1416,63 @@ def main():
     version_url_files = 0
 
     screenshot_locales = []
-    if has_screenshots_source():
+    if want_screenshots:
         screenshot_locales, screenshot_file_count, screenshot_locale_count = prepare_screenshots()
         if screenshot_locales:
             print("Prepared screenshot locales: " + ", ".join(screenshot_locales))
     else:
-        print("Skipping screenshot preparation: SCREENSHOTS_ZIP_URL is empty.")
+        clean_prepared_screenshots()
+        print("Skipping screenshot preparation: not requested by run plan.")
 
-    if has_aso_source():
-        aso_rows = read_aso_rows()
-        description_rows = read_description_rows()
-        subscription_rows = read_subscription_rows()
-        if not aso_rows:
-            raise SystemExit("ASO input must contain at least one locale row")
-        metadata_locales, version_url_files = prepare_metadata_files(
-            aso_rows,
-            description_rows,
-            extra_locales=screenshot_locales,
-        )
-        aso_locale_count = len(aso_rows)
-        description_locale_count = len(description_rows)
-        subscription_locale_count = write_prepared_subscription_rows(subscription_rows)
-        if subscription_locale_count:
-            if subscription_rows_by_product(subscription_rows):
-                parts = [
-                    f"{product_id} ({len(locales)} locales)"
-                    for product_id, locales in sorted(subscription_rows.items())
-                ]
-                print("Prepared subscription localizations: " + ", ".join(parts))
-            else:
-                print(
-                    "Prepared subscription localizations: "
-                    + ", ".join(sorted(subscription_rows))
-                )
+    if want_aso:
+        if wants_text_rows:
+            aso_rows = read_aso_rows()
+        elif plan.get("run_whats_new"):
+            try:
+                aso_rows = read_aso_rows()
+            except SystemExit:
+                aso_rows = {}
         else:
-            print("No Subs/Subscription sheet found in ASO workbook. Skipping subscription upload.")
-        print("Prepared metadata locales: " + ", ".join(metadata_locales))
+            aso_rows = {}
+        description_rows = (
+            read_description_rows()
+            if (selection is None or "description" in selection or "promotional_text" in selection or bool(plan.get("run_whats_new")))
+            else {}
+        )
+        subscription_rows = (
+            read_subscription_rows()
+            if (selection is None or "subscriptions" in selection)
+            else {}
+        )
+        if not aso_rows and wants_text_rows:
+            raise SystemExit("ASO input must contain at least one locale row")
+        if aso_rows:
+            metadata_locales, version_url_files = prepare_metadata_files(
+                aso_rows,
+                description_rows,
+                extra_locales=screenshot_locales,
+            )
+            aso_locale_count = len(aso_rows)
+            description_locale_count = len(description_rows)
+            print("Prepared metadata locales: " + ", ".join(metadata_locales))
+        if selection is None or "subscriptions" in selection:
+            subscription_locale_count = write_prepared_subscription_rows(subscription_rows)
+            if subscription_locale_count:
+                if subscription_rows_by_product(subscription_rows):
+                    parts = [
+                        f"{product_id} ({len(locales)} locales)"
+                        for product_id, locales in sorted(subscription_rows.items())
+                    ]
+                    print("Prepared subscription localizations: " + ", ".join(parts))
+                else:
+                    print(
+                        "Prepared subscription localizations: "
+                        + ", ".join(sorted(subscription_rows))
+                    )
+            else:
+                print("No Subs/Subscription sheet found in ASO workbook. Skipping subscription upload.")
     else:
-        print("Skipping ASO/metadata preparation: GOOGLE_SHEET_URL is empty.")
+        print("Skipping ASO/metadata preparation: not requested by run plan.")
 
     record_prepare_report(
         aso_skipped=aso_skipped,

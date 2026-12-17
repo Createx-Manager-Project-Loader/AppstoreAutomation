@@ -95,9 +95,13 @@ has_description_metadata() {
 }
 
 # Автоматически определяем, какие поля вообще доступны (есть файлы + гейт whats_new).
-AUTO_ITEMS="subtitle,keywords"
+if [[ "${RUN_APP_INFO:-false}" == "true" ]]; then
+  AUTO_ITEMS="keywords"
+else
+  AUTO_ITEMS="subtitle,keywords"
+fi
 if has_description_metadata; then
-  AUTO_ITEMS="subtitle,keywords,description"
+  AUTO_ITEMS="$AUTO_ITEMS,description"
 fi
 
 if compgen -G "$REPO_ROOT/metadata/*/promotional_text.txt" >/dev/null; then
@@ -128,6 +132,7 @@ if [[ -n "$REQUESTED_ITEMS" ]]; then
   for _item in "${_requested[@]}"; do
     _item="${_item//[[:space:]]/}"
     [[ -z "$_item" ]] && continue
+    [[ "${RUN_APP_INFO:-false}" == "true" && "$_item" == "subtitle" ]] && continue
     if [[ ",$AUTO_ITEMS," == *",$_item,"* ]]; then
       METADATA_ITEMS="${METADATA_ITEMS:+$METADATA_ITEMS,}$_item"
     fi

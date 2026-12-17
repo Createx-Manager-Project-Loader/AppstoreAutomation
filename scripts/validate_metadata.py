@@ -11,9 +11,12 @@ from prepare_metadata import (
     PREPARED_SUBSCRIPTION_PATH,
     LOCALE_RE,
     REPO_ROOT,
+    SELECTION_APP_INFO_FIELDS,
+    SELECTION_METADATA_FIELDS,
     get_release_notes_fallback,
     read_aso_rows,
     read_description_rows,
+    read_selection,
     read_subscription_rows,
     resolve_run_plan,
     subscription_locale_count,
@@ -44,42 +47,52 @@ def is_strict_validation() -> bool:
     return os.environ.get("VALIDATION_STRICT", "").lower() in {"1", "true", "yes", "on"}
 
 
-def collect_aso_locale_issues(aso_rows, description_rows) -> dict[str, list[str]]:
+def collect_aso_locale_issues(aso_rows, description_rows, selection=None) -> dict[str, list[str]]:
     issues: dict[str, list[str]] = {}
 
     def note(locale: str, message: str) -> None:
         issues.setdefault(locale, []).append(message)
 
+    check_fields = []
+    if selection is None or "name" in selection:
+        check_fields.append("title")
+    if selection is None or "subtitle" in selection:
+        check_fields.append("subtitle")
+    if selection is None or "keywords" in selection:
+        check_fields.append("keywords")
+    check_description = selection is None or "description" in selection
+
     for locale, row in aso_rows.items():
-        for field in ("title", "subtitle", "keywords"):
+        for field in check_fields:
             value = row.get(field, "").strip()
             if not value:
                 continue
             if len(value) > LIMITS[field]:
                 note(locale, f"{field} is {len(value)} chars; max is {LIMITS[field]}")
-        if "\n" in row.get("keywords", ""):
+        if ("keywords" in check_fields) and "\n" in row.get("keywords", ""):
             note(locale, "keywords must be a single line")
 
-    if description_rows:
+    if check_description and description_rows:
         for locale, row in description_rows.items():
             value = row.get("description", "").strip()
             if value and len(value) > LIMITS["description"]:
                 note(locale, f"description is {len(value)} chars; max is {LIMITS['description']}")
 
-    metadata_dir = resolve_metadata_dir()
-    if metadata_dir.exists():
-        for locale_dir in metadata_dir.iterdir():
-            if not locale_dir.is_dir() or not LOCALE_RE.match(locale_dir.name):
-                continue
-            description_path = locale_dir / "description.txt"
-            if not description_path.is_file():
-                continue
-            value = description_path.read_text(encoding="utf-8").strip()
-            if len(value) > LIMITS["description"]:
-                note(
-                    locale_dir.name,
-                    f"description is {len(value)} chars; max is {LIMITS['description']}",
-                )
+    if check_description:
+        metadata_dir = resolve_metadata_dir()
+        if metadata_dir.exists():
+            for locale_dir in metadata_dir.iterdir():
+                if not locale_dir.is_dir() or not LOCALE_RE.match(locale_dir.name):
+                    continue
+                description_path = locale_dir / "description.txt"
+                if not description_path.is_file():
+                    continue
+                value = description_path.read_text(encoding="utf-8").strip()
+                if len(value) > LIMITS["description"]:
+                    note(
+                        locale_dir.name,
+                        f"description is {len(value)} chars; max is {LIMITS['description']}",
+                    )
 
     return issues
 
@@ -319,32 +332,42 @@ def main():
     description_rows = {}
     subscription_rows = {}
 
+    selection = read_selection()
+    wants_text_rows = selection is None or bool(
+        selection & (SELECTION_METADATA_FIELDS | SELECTION_APP_INFO_FIELDS)
+    )
+    wants_subs_rows = selection is None or "subscriptions" in selection
+
     if prepare_aso:
         try:
             aso_rows = read_aso_rows()
         except SystemExit as error:
-            errors.append(str(error))
+            if wants_text_rows:
+                errors.append(str(error))
 
-        try:
-            description_rows = read_description_rows()
-        except SystemExit as error:
-            errors.append(str(error))
+        if selection is None or "description" in selection or "promotional_text" in selection or run_whats_new:
+            try:
+                description_rows = read_description_rows()
+            except SystemExit as error:
+                errors.append(str(error))
 
         if not errors:
-            subscription_rows = read_subscription_rows()
-            if subscription_rows:
-                locale_issues = merge_locale_issues(
-                    locale_issues,
-                    collect_subscription_locale_issues(subscription_rows),
-                )
+            if wants_subs_rows:
+                subscription_rows = read_subscription_rows()
+                if subscription_rows:
+                    locale_issues = merge_locale_issues(
+                        locale_issues,
+                        collect_subscription_locale_issues(subscription_rows),
+                    )
 
-            if not aso_rows:
-                errors.append("ASO input has no locale rows")
-            else:
-                locale_issues = merge_locale_issues(
-                    locale_issues,
-                    collect_aso_locale_issues(aso_rows, description_rows),
-                )
+            if wants_text_rows:
+                if not aso_rows:
+                    errors.append("ASO input has no locale rows")
+                else:
+                    locale_issues = merge_locale_issues(
+                        locale_issues,
+                        collect_aso_locale_issues(aso_rows, description_rows, selection=selection),
+                    )
 
     screenshot_locales = prepared_screenshot_locales()
     if prepare_screenshots and not screenshot_locales:

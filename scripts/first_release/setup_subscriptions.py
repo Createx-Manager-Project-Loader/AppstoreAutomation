@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import re
 import sys
 import time
@@ -234,6 +235,8 @@ class Subscriptions:
         self.locale = locale
         self.shots = shots
         self.gaps: dict[str, dict] = {}
+        self.overwrite: bool = False
+        self.last_shot_status: str = "skipped"
         # Некритичное, что не встало: grace period, пробный период. Продукт
         # без них всё равно уходит на ревью — это предупреждение, не сбой.
         self.soft: list[str] = []
@@ -336,11 +339,30 @@ class Subscriptions:
             raise
         return created["data"]["id"]
 
-    def localization(self, sub_id: str, product: dict) -> None:
+    def localization(self, sub_id: str, product: dict, overwrite: bool = False) -> str:
         for existing in self.client.get_all(
                 f"/subscriptions/{sub_id}/subscriptionLocalizations?limit=50"):
             if existing["attributes"].get("locale") == self.locale:
-                return
+                if not overwrite:
+                    return "skipped"
+                attrs = existing.get("attributes", {})
+                if (attrs.get("name") or "") == product["display_name"] and (
+                    attrs.get("description") or ""
+                ) == product["description"]:
+                    return "unchanged"
+                self.client.request(
+                    "PATCH",
+                    f"/subscriptionLocalizations/{existing['id']}",
+                    json={"data": {
+                        "type": "subscriptionLocalizations",
+                        "id": existing["id"],
+                        "attributes": {
+                            "name": product["display_name"],
+                            "description": product["description"],
+                        },
+                    }},
+                )
+                return "updated"
         self.client.request("POST", "/subscriptionLocalizations", json={"data": {
             "type": "subscriptionLocalizations",
             "attributes": {"name": product["display_name"],
@@ -348,14 +370,15 @@ class Subscriptions:
                            "locale": self.locale},
             "relationships": {"subscription": {
                 "data": {"type": "subscriptions", "id": sub_id}}}}})
+        return "created"
 
     # ── доступность: обязательный шаг перед ценой ──────────────────────────
 
     def availability(self, sub_id: str) -> list[str]:
         """Страны подписки = страны приложения. Возвращает их коды."""
-        rows = self.client.request(
-            "GET", f"https://api.appstoreconnect.apple.com/v2/appAvailabilities/"
-                   f"{self.app_id}/territoryAvailabilities?limit=200&include=territory")
+        rows = self.maybe(
+            f"https://api.appstoreconnect.apple.com/v2/appAvailabilities/"
+            f"{self.app_id}/territoryAvailabilities?limit=200&include=territory") or {}
         codes = [r["relationships"]["territory"]["data"]["id"]
                  for r in rows.get("data", []) if r["attributes"].get("available")]
         if not codes:
@@ -396,14 +419,33 @@ class Subscriptions:
         return [base["id"]] + [p["id"] for p in equalized]
 
     def set_prices(self, sub_id: str, price: float, currency: str = "USD") -> int:
-        have = {
-            row["relationships"]["territory"]["data"]["id"]
-            for row in self.client.request(
-                "GET", f"/subscriptions/{sub_id}/prices?limit=200&include=territory"
-            ).get("data", [])
+        prices_path = f"/subscriptions/{sub_id}/prices?limit=200&include=territory"
+        if hasattr(self.client, "get_all"):
+            rows = self.client.get_all(prices_path)
+        else:
+            rows = []
+            next_path: str | None = prices_path
+            while next_path:
+                resp = self.client.request("GET", next_path)
+                rows.extend(resp.get("data", []))
+                next_path = resp.get("links", {}).get("next")
+        have_by_territory = {
+            row["relationships"]["territory"]["data"]["id"]: (
+                ((row.get("relationships") or {}).get("subscriptionPricePoint") or {}).get("data") or {}
+            ).get("id")
+            for row in rows
         }
+        have = set(have_by_territory)
         wanted = self.price_points(sub_id, price, currency)
         if have and len(have) >= len(wanted):
+            base_country = base_territory(currency)
+            existing_base_point = have_by_territory.get(base_country)
+            if existing_base_point and wanted and existing_base_point != wanted[0]:
+                print(
+                    f"    ПРЕДУПРЕЖДЕНИЕ: у подписки уже задана сетка цен ({base_country}), "
+                    "новая цена в сторе не перезаписана — смените тарифную сетку в App Store Connect.",
+                    file=sys.stderr,
+                )
             return len(have)
 
         def put(point_id: str) -> None:
@@ -425,21 +467,29 @@ class Subscriptions:
 
     # ── скриншот для ревью ────────────────────────────────────────────────
 
-    def screenshot(self, sub_id: str, product_id: str) -> bool:
-        existing = self.maybe(f"/subscriptions/{sub_id}/appStoreReviewScreenshot")
-        if existing and existing.get("data"):
-            return True
+    def screenshot(self, sub_id: str, product_id: str, overwrite: bool = False) -> bool:
         if self.shots is None:
-            return False
+            existing = self.maybe(f"/subscriptions/{sub_id}/appStoreReviewScreenshot")
+            has_existing = bool(existing and existing.get("data"))
+            self.last_shot_status = "exists" if has_existing else "skipped"
+            return has_existing
 
-        # Имя файла = product id: у кадра нет локалей, и привязать его к
-        # тарифу больше нечем. Это же правило написано ПМу в консоли.
+        # Сначала находим замену на диске, и только потом удаляем старый кадр у Apple,
+        # чтобы ошибка с архивом не оставила подписку в MISSING_METADATA без скриншота.
         found = [p for p in sorted(self.shots.iterdir())
                  if p.is_file() and p.stem == product_id]
         if not found:
             raise Problem(
                 f"в архиве подписок нет кадра для «{product_id}» — имя файла должно "
                 f"быть ровно product id, нашлось: {[p.name for p in self.shots.iterdir()]}")
+
+        existing = self.maybe(f"/subscriptions/{sub_id}/appStoreReviewScreenshot")
+        if existing and existing.get("data"):
+            if not overwrite:
+                self.last_shot_status = "exists"
+                return True
+            old_id = existing["data"]["id"]
+            self.client.request("DELETE", f"/subscriptionAppStoreReviewScreenshots/{old_id}")
 
         image = found[0]
         data = image.read_bytes()
@@ -457,6 +507,7 @@ class Subscriptions:
                 "type": "subscriptionAppStoreReviewScreenshots", "id": shot_id,
                 "attributes": {"uploaded": True,
                                "sourceFileChecksum": hashlib.md5(data).hexdigest()}}})
+        self.last_shot_status = "uploaded"
         return True
 
     # ── один продукт целиком ──────────────────────────────────────────────
@@ -506,12 +557,13 @@ class Subscriptions:
                      "attributes": GRACE_PERIOD}})
         return "включён: 28 дней, все продления, прод и песочница"
 
-    def apply(self, group_id: str, product: dict, notes: str | None) -> str:
+    def apply(self, group_id: str, product: dict, notes: str | None, overwrite: bool = False) -> str:
+        effective_overwrite = overwrite or getattr(self, "overwrite", False)
         sub_id = self.product(group_id, product, notes)
-        self.localization(sub_id, product)
+        self.localization(sub_id, product, overwrite=effective_overwrite)
         codes = self.availability(sub_id)
         placed = self.set_prices(sub_id, product["price"], product.get("currency", "USD"))
-        shot = self.screenshot(sub_id, product["product_id"])
+        shot = self.screenshot(sub_id, product["product_id"], overwrite=effective_overwrite)
         print(f"    страны: {len(codes)}, цены: {placed}, кадр для ревью: "
               f"{'есть' if shot else 'НЕТ'}")
         if product.get("trial_note"):
@@ -604,11 +656,56 @@ def products_from(listing: dict) -> tuple[list[dict], list[str]]:
     return out, skipped
 
 
+def text_updates_from(listing: dict) -> tuple[list[dict], list[str]]:
+    """Обновления только текстов существующих подписок (без цены и длительности)."""
+    raw = dig(listing, "subscriptions.products")
+    if not isinstance(raw, list) or not raw:
+        return [], ["subscriptions.products: нет ни одного продукта"]
+
+    out, skipped = [], []
+    for index, item in enumerate(raw, start=1):
+        if not isinstance(item, dict):
+            skipped.append(f"продукт №{index}: ожидается блок полей")
+            continue
+
+        name = value_of(item, "id")[0] or f"№{index}"
+        missing = []
+
+        def take(key: str):
+            text, why = value_of(item, key)
+            if text is None:
+                missing.append(f"{key} ({why})")
+            return text
+
+        values = {key: take(key) for key in ("id", "display_name", "description")}
+        if missing:
+            skipped.append(f"продукт {name}: не заполнено — {', '.join(missing)}")
+            continue
+
+        display_name = values["display_name"].strip()
+        description = values["description"].strip()
+        if len(display_name) > 30:
+            skipped.append(f"продукт {name}: отображаемое имя длиннее 30 знаков ({len(display_name)})")
+            continue
+        if len(description) > 45:
+            skipped.append(f"продукт {name}: описание длиннее 45 знаков ({len(description)})")
+            continue
+
+        out.append({
+            "product_id": values["id"].strip(),
+            "display_name": display_name,
+            "description": description,
+        })
+    return out, skipped
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--listing", type=Path, required=True)
     parser.add_argument("--screenshots", type=Path,
                         help="папка с кадрами для ревью: имя файла = product id")
+    parser.add_argument("--locale", default="",
+                        help="явная локаль подписок (по умолчанию meta.locale)")
     parser.add_argument("--verify", action="store_true", help="только прочитать состояние")
     args = parser.parse_args()
 
@@ -617,8 +714,147 @@ def main() -> int:
         print(f"ERROR: {args.listing} — не похоже на листинг App Store", file=sys.stderr)
         return 1
 
+    shots = args.screenshots if args.screenshots and args.screenshots.is_dir() else None
+    overwrite = os.environ.get("FIRST_RELEASE_OVERWRITE", "").strip().lower() in (
+        "yes", "true", "1")
+    sub_locale = str(dig(listing, "subscriptions.locale") or "").strip()
+    locale = sub_locale or args.locale.strip() or str(dig(listing, "meta.locale") or "en-US")
+
+    if dig(listing, "subscriptions") is not None and bool(dig(listing, "subscriptions.update_only")):
+        items, skipped = text_updates_from(listing)
+        if skipped:
+            print(f"Пропущено продуктов: {len(skipped)}")
+            for line in skipped:
+                print(f"  - {line}")
+        if not items:
+            print("ERROR: нет ни одной подписки для обновления текстов.", file=sys.stderr)
+            return 1
+
+        client = AppStoreConnectClient(
+            key_id=require_env("ASC_KEY_ID"),
+            issuer_id=require_env("ASC_ISSUER_ID"),
+            key_path=Path(require_env("ASC_KEY_PATH")),
+        )
+        app = find_app(client, require_env("APP_IDENTIFIER"))
+        setup = Subscriptions(client, app["id"], listing, locale, shots)
+        setup.overwrite = overwrite
+        groups = client.get_all(f"/apps/{app['id']}/subscriptionGroups?limit=200")
+        by_product_id: dict[str, str] = {}
+        for grp in groups:
+            subs = client.get_all(f"/subscriptionGroups/{grp['id']}/subscriptions?limit=100")
+            for sub in subs:
+                pid = str(sub.get("attributes", {}).get("productId") or "").strip()
+                if pid:
+                    by_product_id[pid] = sub["id"]
+
+        missing_ids = [item["product_id"] for item in items if item["product_id"] not in by_product_id]
+        if missing_ids:
+            print(
+                f"ERROR: подписки не найдены в App Store Connect: {', '.join(missing_ids)}. "
+                f"Доступные product id: {', '.join(sorted(by_product_id)) or 'нет'}",
+                file=sys.stderr,
+            )
+            return 1
+
+        images_by_stem = (
+            {
+                p.stem: p
+                for p in sorted(shots.iterdir())
+                if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg"}
+            }
+            if shots
+            else {}
+        )
+        wanted_ids = {item["product_id"] for item in items}
+        extra_images = [p.name for stem, p in images_by_stem.items() if stem not in wanted_ids]
+        if extra_images:
+            print(
+                f"  ПРЕДУПРЕЖДЕНИЕ: лишние файлы в архиве подписок не совпали с выбранными product id: {', '.join(extra_images)}",
+                file=sys.stderr,
+            )
+
+        failed_items: list[str] = []
+        for item in items:
+            pid = item["product_id"]
+            sub_id = by_product_id[pid]
+            if not args.verify:
+                try:
+                    loc_status = setup.localization(sub_id, item, overwrite=overwrite)
+                    status_label = {
+                        "created": "добавлены",
+                        "updated": "обновлены",
+                        "unchanged": "без изменений",
+                        "skipped": "пропущены (уже заполнены, перезапись выключена)",
+                    }.get(loc_status, loc_status)
+                    print(f"  тексты подписки {pid} ({locale}): {status_label}")
+                    if pid in images_by_stem:
+                        setup.screenshot(sub_id, pid, overwrite=overwrite)
+                        shot_label = (
+                            "загружен"
+                            if setup.last_shot_status == "uploaded"
+                            else "пропущен (уже есть в сторе, перезапись выключена)"
+                        )
+                        print(f"  кадр для ревью {pid}: {shot_label}")
+                except (Problem, AppStoreConnectError) as error:
+                    print(f"  НЕТ подписка {pid}: {short_error(error)}", file=sys.stderr)
+                    failed_items.append(pid)
+        if failed_items:
+            print(f"ERROR: не удалось обновить подписки: {', '.join(failed_items)}", file=sys.stderr)
+            return 1
+        print(f"Локализации подписок обработаны: {len(items)} шт.")
+        return 0
+
     if dig(listing, "subscriptions") is None:
-        print("Подписок в листинге нет — шаг пропущен.")
+        if shots is None:
+            print("Подписок в листинге нет — шаг пропущен.")
+            return 0
+        images = [p for p in sorted(shots.iterdir())
+                  if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg"}]
+        if not images:
+            print("В архиве подписок нет изображений — шаг пропущен.")
+            return 0
+        client = AppStoreConnectClient(
+            key_id=require_env("ASC_KEY_ID"),
+            issuer_id=require_env("ASC_ISSUER_ID"),
+            key_path=Path(require_env("ASC_KEY_PATH")),
+        )
+        app = find_app(client, require_env("APP_IDENTIFIER"))
+        setup = Subscriptions(client, app["id"], listing, locale, shots)
+        setup.overwrite = overwrite
+        groups = client.get_all(f"/apps/{app['id']}/subscriptionGroups?limit=200")
+        by_product_id: dict[str, str] = {}
+        for grp in groups:
+            subs = client.get_all(f"/subscriptionGroups/{grp['id']}/subscriptions?limit=100")
+            for sub in subs:
+                pid = str(sub.get("attributes", {}).get("productId") or "").strip()
+                if pid:
+                    by_product_id[pid] = sub["id"]
+        missing = [img.name for img in images if img.stem not in by_product_id]
+        if missing:
+            print(
+                f"ERROR: кадры подписок не совпали с product id в App Store Connect: "
+                f"{', '.join(missing)}. Найдены подписки: {', '.join(sorted(by_product_id)) or 'нет'}",
+                file=sys.stderr,
+            )
+            return 1
+        failed_shots: list[str] = []
+        for img in images:
+            pid = img.stem
+            try:
+                setup.screenshot(by_product_id[pid], pid, overwrite=overwrite)
+                shot_label = (
+                    "загружен"
+                    if setup.last_shot_status == "uploaded"
+                    else "пропущен (уже есть в сторе, перезапись выключена)"
+                )
+                print(f"  кадр для ревью {pid}: {shot_label} ({img.name})")
+            except (Problem, AppStoreConnectError) as error:
+                print(f"  НЕТ кадр для ревью {pid}: {short_error(error)}", file=sys.stderr)
+                failed_shots.append(pid)
+        if failed_shots:
+            print(f"ERROR: не удалось загрузить кадры подписок: {', '.join(failed_shots)}", file=sys.stderr)
+            return 1
+        print(f"Кадры подписок обработаны: {len(images)} шт.")
         return 0
 
     client = AppStoreConnectClient(
@@ -627,10 +863,9 @@ def main() -> int:
         key_path=Path(require_env("ASC_KEY_PATH")),
     )
     app = find_app(client, require_env("APP_IDENTIFIER"))
-    locale = str(dig(listing, "meta.locale") or "en-US")
 
-    shots = args.screenshots if args.screenshots and args.screenshots.is_dir() else None
     setup = Subscriptions(client, app["id"], listing, locale, shots)
+    setup.overwrite = overwrite
 
     group_name, why = value_of(listing, "subscriptions.group")
     if group_name is None:

@@ -234,13 +234,21 @@ def build(listing: dict, out_dir: Path) -> dict:
             return None
         return text
 
+    partial_update = bool(dig(listing, "meta.partial_update"))
+    skip_version = {"version.support_url", "version.marketing_url"} if partial_update else set()
+    skip_flat = {"version.copyright"} if partial_update else set()
+
     for path, name in {**VERSION_FIELDS, **APP_FIELDS}.items():
+        if path in skip_version:
+            continue
         text = take(path)
         if text is not None:
             write(locale_dir / f"{name}.txt", text)
             written.append(f"{locale}/{name}.txt")
 
     for path, name in FLAT_FIELDS.items():
+        if path in skip_flat:
+            continue
         text = take(path)
         if text is None:
             continue
@@ -278,14 +286,21 @@ def build(listing: dict, out_dir: Path) -> dict:
     # Подписки здесь тоже не раскладываются: их заводит setup_subscriptions.py
     # прямыми вызовами — у deliver для продуктов ничего нет.
 
-    options = {}
+    options = {
+        "locale": locale,
+        "explicit_locale": bool(dig(listing, "meta.explicit_locale")),
+    }
     for key, path in [("release_type", "version.release_type"),
                       ("version_string", "version.version_string")]:
         text = take(path)
         if text is not None:
             options[key] = text
 
-    if not written:
+    has_direct_sections = any(
+        dig(listing, key) is not None
+        for key in ("review_info", "age_rating", "pricing", "declarations", "subscriptions")
+    )
+    if not written and not partial_update and not has_direct_sections:
         raise Problem(skipped)
 
     write_json(out_dir / "deliver_options.json", options)

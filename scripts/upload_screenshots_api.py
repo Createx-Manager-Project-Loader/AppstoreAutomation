@@ -61,6 +61,11 @@ DISPLAY_TYPES_BY_SIZE = {
     (1334, 750): "APP_IPHONE_47",
     (640, 1136): "APP_IPHONE_40",
     (1136, 640): "APP_IPHONE_40",
+    # iPhone Duo (5.4" Outer / 7.6" Inner)
+    (1398, 2034): "APP_IPHONE_DUO",
+    (2034, 1398): "APP_IPHONE_DUO",
+    (2007, 2853): "APP_IPHONE_DUO",
+    (2853, 2007): "APP_IPHONE_DUO",
     # iPad
     (2048, 2732): "APP_IPAD_PRO_3GEN_129",
     (2732, 2048): "APP_IPAD_PRO_3GEN_129",
@@ -573,6 +578,10 @@ EXPERIMENT_PARENT = (
     "appStoreVersionExperimentTreatmentLocalizations",
     "appStoreVersionExperimentTreatmentLocalization",
 )
+CPP_PARENT = (
+    "appCustomProductPageLocalizations",
+    "appCustomProductPageLocalization",
+)
 
 
 def list_screenshot_sets(
@@ -916,6 +925,12 @@ def grouped_images(locale_dir: Path) -> dict[str, list[Path]]:
     for image in images:
         display_type = display_type_for_image(image)
         groups.setdefault(display_type, []).append(image)
+    for display_type, group in groups.items():
+        if len(group) > 10:
+            raise AppStoreConnectError(
+                f"Too many screenshots for {locale_dir.name} / {display_type}: "
+                f"{len(group)} (App Store Connect accepts at most 10 per display set)."
+            )
     return groups
 
 

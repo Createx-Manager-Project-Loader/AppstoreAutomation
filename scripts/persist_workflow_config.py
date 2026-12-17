@@ -136,7 +136,11 @@ def persist_config() -> bool:
 
     text = CONFIG_PATH.read_text(encoding="utf-8")
     any_changed = False
+    preserve_if_empty = {"google_sheet_url", "screenshots_zip_url", "release_notes"}
     for key, value in updates.items():
+        if key in preserve_if_empty and not value:
+            print(f"  {key} (kept): empty workflow input ignored")
+            continue
         text, changed = replace_config_key(text, key, value)
         any_changed = any_changed or changed
         preview = value[:80] + ("..." if len(value) > 80 else "")

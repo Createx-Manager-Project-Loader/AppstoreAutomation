@@ -42,7 +42,7 @@ sys.path.insert(0, str(SCRIPT_DIR))
 sys.path.insert(0, str(SCRIPT_DIR.parent))
 
 from currency import CurrencyError, currency_of, territory_of as base_territory  # noqa: E402
-from build_metadata import dig, value_of  # noqa: E402
+from build_metadata import dig, url_problem, value_of  # noqa: E402
 from upload_screenshots_api import (  # noqa: E402
     AppStoreConnectClient,
     AppStoreConnectError,
@@ -209,8 +209,10 @@ class Setup:
         rating = dig(self.listing, "age_rating")
         answers = rating.get("answers") if isinstance(rating, dict) else None
         status = str(rating.get("status") or "") if isinstance(rating, dict) else ""
+        partial = bool(dig(self.listing, "meta.partial_update"))
         if rating is None:
-            self.skipped.append("age_rating: нет в файле")
+            if not partial:
+                self.skipped.append("age_rating: нет в файле")
         elif not isinstance(answers, dict) or not answers:
             # Строка вида «4+» ответами на анкету не является: «4+» Apple
             # считает сама, а на вход эндпоинт принимает только ответы.
@@ -232,8 +234,8 @@ class Setup:
         if review:
             out.append(Step("информация для ревью", review,
                             self.set_review, self.get_review, self.filled_review,
-                            soft=True))
-        else:
+                            soft=not partial))
+        elif not partial:
             self.skipped.append("review_info: в листинге нет ни одного поля")
 
         tier = self.field("pricing.tier", required=False)
@@ -269,6 +271,32 @@ class Setup:
             out.append(Step("экспортное соответствие", want, self.set_export, self.get_export,
                             blocked=self.export_blocked))
 
+        if dig(self.listing, "meta.partial_update"):
+            copyright_text = self.field("version.copyright", required=False)
+            if copyright_text is not None:
+                out.append(Step("копирайт", str(copyright_text).strip(),
+                                self.set_copyright, self.get_copyright,
+                                self.get_copyright))
+
+            for path, attr, label in (
+                ("version.support_url", "supportUrl", "Support URL"),
+                ("version.marketing_url", "marketingUrl", "Marketing URL"),
+            ):
+                url = self.field(path, required=False)
+                if url is not None:
+                    problem = url_problem(str(url))
+                    if problem:
+                        self.skipped.append(f"{path}: «{str(url).strip()}» — {problem}; Apple не примет")
+                    else:
+                        clean_url = str(url).strip()
+                        out.append(Step(
+                            label,
+                            clean_url,
+                            lambda want, a=attr: self.set_version_url(a, want),
+                            lambda a=attr: self.get_version_url(a),
+                            lambda a=attr: self.get_version_url(a),
+                        ))
+
         return out
 
     def field(self, path: str, required: bool = True):
@@ -276,7 +304,8 @@ class Setup:
         if text is None:
             if required:
                 raise Problem(f"{path}: {why}")
-            self.skipped.append(f"{path}: {why}")
+            if not (dig(self.listing, "meta.partial_update") and why == "нет в файле"):
+                self.skipped.append(f"{path}: {why}")
             return None
         return text
 
@@ -528,11 +557,14 @@ class Setup:
         for path, attribute in self.REVIEW_ATTRS.items():
             text = self.field(path, required=False)
             if text is not None and str(text).strip():
-                want[attribute] = str(text)
+                want[attribute] = str(text).strip()
         if want:
-            # Apple хранит признак отдельно от самих полей: без него демо-данные
-            # не показываются ревьюеру, даже если записаны.
-            want["demoAccountRequired"] = bool(want.get("demoAccountName"))
+            partial = bool(dig(self.listing, "meta.partial_update"))
+            if want.get("demoAccountName") or not partial:
+                # Apple хранит признак отдельно от самих полей: без него демо-данные
+                # не показываются ревьюеру, даже если записаны. При точечном обновлении
+                # без демо-логина не сбрасываем demoAccountRequired в False на PATCH.
+                want["demoAccountRequired"] = bool(want.get("demoAccountName"))
         return want
 
     def review_detail_id(self):
@@ -545,8 +577,10 @@ class Setup:
             self.client.request("PATCH", f"/appStoreReviewDetails/{detail}", json={"data": {
                 "type": "appStoreReviewDetails", "id": detail, "attributes": want}})
             return
+        attrs = dict(want)
+        attrs.setdefault("demoAccountRequired", False)
         self.client.request("POST", "/appStoreReviewDetails", json={"data": {
-            "type": "appStoreReviewDetails", "attributes": want,
+            "type": "appStoreReviewDetails", "attributes": attrs,
             "relationships": {"appStoreVersion": {"data": {
                 "type": "appStoreVersions", "id": self.version_id()}}}}})
 
@@ -565,6 +599,48 @@ class Setup:
     def filled_review(self):
         given = {k: v for k, v in self.get_review().items() if k != "demoAccountRequired"}
         return f"{len(given)} полей" if given else None
+
+    def set_copyright(self, want: str) -> None:
+        version = self.version_id()
+        self.client.request("PATCH", f"/appStoreVersions/{version}", json={"data": {
+            "type": "appStoreVersions", "id": version, "attributes": {"copyright": want}}})
+
+    def get_copyright(self) -> str | None:
+        payload = self.client.request(
+            "GET", f"/appStoreVersions/{self.version_id()}?fields[appStoreVersions]=copyright")
+        return payload["data"]["attributes"].get("copyright")
+
+    def _target_version_localizations(self) -> list[dict]:
+        locs = self.client.get_all(
+            f"/appStoreVersions/{self.version_id()}/appStoreVersionLocalizations?limit=200")
+        if dig(self.listing, "meta.explicit_locale"):
+            target_locale = str(dig(self.listing, "meta.locale") or "").strip()
+            if target_locale:
+                filtered = [
+                    loc for loc in locs
+                    if loc.get("attributes", {}).get("locale") == target_locale
+                ]
+                if not filtered:
+                    raise Problem(f"локализация «{target_locale}» не найдена у версии в App Store Connect")
+                return filtered
+        return locs
+
+    def set_version_url(self, attr: str, want: str) -> None:
+        locs = self._target_version_localizations()
+        if not locs:
+            raise Problem("у версии нет ни одной локализации в App Store Connect")
+        for loc in locs:
+            self.client.request("PATCH", f"/appStoreVersionLocalizations/{loc['id']}", json={"data": {
+                "type": "appStoreVersionLocalizations", "id": loc["id"], "attributes": {attr: want}}})
+
+    def get_version_url(self, attr: str) -> str | None:
+        locs = self._target_version_localizations()
+        if not locs:
+            return None
+        vals = [str(loc.get("attributes", {}).get(attr) or "") for loc in locs]
+        if len(set(vals)) == 1:
+            return vals[0] or None
+        return ", ".join(vals)
 
     def maybe(self, path: str):
         """GET, отвечающий None вместо исключения на 404.
