@@ -17,14 +17,19 @@ def app_primary_locale(client, app_id: str) -> str:
 
 def list_pages(client, app_id: str) -> list[dict[str, Any]]:
     """Все CPP приложения с версиями, локализациями и количеством скринов."""
-    response = client.request(
-        "GET",
-        f"/apps/{app_id}/appCustomProductPages?limit=50"
+    raw_pages: list[dict[str, Any]] = []
+    included: list[dict[str, Any]] = []
+    next_path: str | None = (
+        f"/apps/{app_id}/appCustomProductPages?limit=200"
         "&fields[appCustomProductPages]=name,url,visible"
         "&include=appCustomProductPageVersions"
-        "&fields[appCustomProductPageVersions]=version,state,deepLink",
+        "&fields[appCustomProductPageVersions]=version,state,deepLink"
     )
-    included = response.get("included") or []
+    while next_path:
+        response = client.request("GET", next_path)
+        raw_pages.extend(response.get("data") or [])
+        included.extend(response.get("included") or [])
+        next_path = (response.get("links") or {}).get("next")
     versions_by_id = {
         item["id"]: item
         for item in included
@@ -32,7 +37,7 @@ def list_pages(client, app_id: str) -> list[dict[str, Any]]:
     }
 
     pages: list[dict[str, Any]] = []
-    for raw_page in response.get("data") or []:
+    for raw_page in raw_pages:
         attrs = raw_page.get("attributes") or {}
         ver_refs = (
             (raw_page.get("relationships") or {})
@@ -216,6 +221,7 @@ def ensure_localization(
     version_id: str,
     locale: str,
     promo_text: str | None = None,
+    clear_promo: bool = False,
 ) -> str:
     existing_locs = client.get_all(
         f"/appCustomProductPageVersions/{version_id}/appCustomProductPageLocalizations"
@@ -223,10 +229,11 @@ def ensure_localization(
     )
     for loc in existing_locs:
         if (loc.get("attributes") or {}).get("locale") == locale:
-            if promo_text is not None:
-                clean = promo_text.strip()
+            if promo_text is not None or clear_promo:
+                clean = (promo_text or "").strip()
                 current = (loc.get("attributes") or {}).get("promotionalText") or ""
-                if clean and clean != current:
+                # Пустой текст — только по явной просьбе очистить, иначе не трогаем.
+                if (clean and clean != current) or (clear_promo and not clean and current):
                     client.request(
                         "PATCH",
                         f"/appCustomProductPageLocalizations/{loc['id']}",
@@ -234,7 +241,7 @@ def ensure_localization(
                             "data": {
                                 "type": "appCustomProductPageLocalizations",
                                 "id": loc["id"],
-                                "attributes": {"promotionalText": clean},
+                                "attributes": {"promotionalText": clean or None},
                             }
                         },
                     )

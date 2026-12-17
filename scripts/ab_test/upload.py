@@ -116,8 +116,18 @@ def spread(archive_path: Path, label: str, target: Path,
                 foreign.append(member.filename)
                 continue
 
+            # Папки устройств внутри языка (iPhone / iPhone Duo / iPad) сохраняем
+            # подпапками: иначе одинаковые имена 01.png из разных устройств
+            # перезаписывают друг друга, и один набор теряется, а другой
+            # заливается дважды. Тип кадра всё равно определяется по размеру.
+            dirs = list(name.parts[:-1])
+            loc_idx = next(i for i, part in enumerate(dirs) if store_locale(part))
             out_dir = target / locale
-            out_dir.mkdir(exist_ok=True)
+            for part in dirs[loc_idx + 1:]:
+                if part in ("", ".", "..") or "/" in part or "\\" in part:
+                    continue
+                out_dir = out_dir / part
+            out_dir.mkdir(parents=True, exist_ok=True)
             out_path = out_dir / name.name
             out_path.write_bytes(archive.read(member))
             by_locale.setdefault(locale, []).append(out_path)
@@ -311,6 +321,13 @@ def main() -> int:
     else:
         print(f"Тест найден: «{found['name']}» ({found['id']}), "
               f"состояние {found['state']}")
+        # Apple даёт менять кадры только до отправки на ревью или после реджекта.
+        editable_states = {None, "PREPARE_FOR_SUBMISSION", "READY_FOR_REVIEW", "REJECTED"}
+        if found.get("state") not in editable_states:
+            print(f"ERROR: тест «{found['name']}» в состоянии {found['state']} — "
+                  "Apple не даёт менять его кадры. Остановите тест или заведите новый.",
+                  file=sys.stderr)
+            return 1
 
     # Основной язык приложения — туда уходят кадры из корня архива.
     primary = primary_locale(client, app["id"])

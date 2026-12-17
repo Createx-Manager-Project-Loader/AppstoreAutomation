@@ -38,11 +38,13 @@ from upload_screenshots_api import (  # noqa: E402
 IMAGES = {".png", ".jpg", ".jpeg"}
 
 
-def spread_zip(archive_path: Path, target: Path) -> dict[str, list[Path]]:
+def spread_zip(archive_path: Path, target: Path, default_locale: str | None = None) -> dict[str, list[Path]]:
     """Раскладывает скриншоты из ZIP по локалям.
 
     Поддерживает иерархию язык → устройство → скрины (en-US/iPhone/01.png,
     en-US/iPhone Duo/01.png, en-US/iPad/01.png) и плоские папки языков (en-US/01.png).
+    Кадры в корне архива уходят в основной язык, если папок языков нет вовсе —
+    как в A/B. Всё, что в итоге пропущено, пишем в лог, а не теряем молча.
     """
     if target.exists():
         shutil.rmtree(target)
@@ -50,6 +52,15 @@ def spread_zip(archive_path: Path, target: Path) -> dict[str, list[Path]]:
 
     by_locale: dict[str, list[Path]] = {}
     per_locale_idx: dict[str, int] = {}
+    skipped: list[zipfile.ZipInfo] = []
+
+    def place(member: zipfile.ZipInfo, locale: str, archive: zipfile.ZipFile) -> None:
+        per_locale_idx[locale] = per_locale_idx.get(locale, 0) + 1
+        out_dir = target / locale
+        out_dir.mkdir(exist_ok=True)
+        out_file = out_dir / f"{per_locale_idx[locale]:02d}_{Path(member.filename).name}"
+        out_file.write_bytes(archive.read(member))
+        by_locale.setdefault(locale, []).append(out_file)
 
     with zipfile.ZipFile(archive_path) as archive:
         members = [
@@ -67,13 +78,20 @@ def spread_zip(archive_path: Path, target: Path) -> dict[str, list[Path]]:
                 None,
             )
             if not locale:
+                skipped.append(member)
                 continue
-            per_locale_idx[locale] = per_locale_idx.get(locale, 0) + 1
-            out_dir = target / locale
-            out_dir.mkdir(exist_ok=True)
-            out_file = out_dir / f"{per_locale_idx[locale]:02d}_{path.name}"
-            out_file.write_bytes(archive.read(member))
-            by_locale.setdefault(locale, []).append(out_file)
+            place(member, locale, archive)
+
+        roots = [m for m in skipped if len(Path(m.filename).parts) == 1]
+        if not by_locale and default_locale and roots:
+            for member in roots:
+                place(member, default_locale, archive)
+            skipped = [m for m in skipped if m not in roots]
+            print(f"  кадры из корня архива ({len(roots)}) — в основной язык {default_locale}")
+
+    if skipped:
+        sample = ", ".join(m.filename for m in skipped[:5])
+        print(f"  пропущено кадров вне папок языков: {len(skipped)} ({sample}{'…' if len(skipped) > 5 else ''})")
 
     for loc in by_locale:
         by_locale[loc].sort(key=image_sort_key)
@@ -92,6 +110,9 @@ def main() -> int:
     page_name = str(page_info.get("name") or "").strip()
     deep_link = str(page_info.get("deep_link") or "").strip()
     promo_text = str(plan.get("promo_text") or "").strip()
+    promo_locale_hint = str(plan.get("promo_locale") or "").strip()
+    # Явная просьба очистить промо-текст (поле в форме стёрли до пустого).
+    promo_clear = bool(plan.get("promo_clear")) and not promo_text
     zip_url = str(plan.get("zip_url") or "").strip()
 
     if not page_id and not page_name:
@@ -105,6 +126,9 @@ def main() -> int:
     )
     app = find_app(client, require_env("APP_IDENTIFIER"))
     primary_locale = cpp_pages.app_primary_locale(client, app["id"])
+    # Промо-текст — одна строка в форме, поэтому пишем его только в ту локаль, чей текст
+    # редактировали (или в основной язык), а не во все языки архива.
+    promo_locale = promo_locale_hint or primary_locale
 
     version_id = ""
     if not page_id:
@@ -142,8 +166,11 @@ def main() -> int:
 
     if not zip_url:
         if promo_text:
-            cpp_pages.ensure_localization(client, version_id, primary_locale, promo_text=promo_text)
-            print(f"Промо-текст обновлён для {primary_locale}.")
+            cpp_pages.ensure_localization(client, version_id, promo_locale, promo_text=promo_text)
+            print(f"Промо-текст обновлён для {promo_locale}.")
+        elif promo_clear:
+            cpp_pages.ensure_localization(client, version_id, promo_locale, clear_promo=True)
+            print(f"Промо-текст очищен для {promo_locale}.")
         return 0
 
     work_dir = PREPARED_DIR / "cpp-upload"
@@ -157,7 +184,7 @@ def main() -> int:
     print("Очищаем метаданные скриншотов (metaclean)...")
     strip_metadata(raw_zip, "CPP screenshots ZIP")
 
-    by_locale = spread_zip(raw_zip, work_dir / "unpacked")
+    by_locale = spread_zip(raw_zip, work_dir / "unpacked", default_locale=primary_locale)
     if not by_locale:
         print("ERROR: в архиве не найдено папок с кодами языков (en-US, de-DE…).", file=sys.stderr)
         return 1
@@ -182,7 +209,8 @@ def main() -> int:
             client,
             version_id,
             locale,
-            promo_text=promo_text if promo_text else None,
+            promo_text=promo_text if promo_text and locale == promo_locale else None,
+            clear_promo=promo_clear and locale == promo_locale,
         )
         existing_sets = {
             (s.get("attributes") or {}).get("screenshotDisplayType"): s["id"]
@@ -196,6 +224,13 @@ def main() -> int:
             label = f"CPP {locale} / {display_type}"
             upload_set(client, set_id, imgs, timeout, dry_run=False, label=label, finalize=True)
             print(f"  {label}: загружено {len(imgs)} кадров")
+
+    if promo_text and promo_locale not in grouped_by_locale:
+        cpp_pages.ensure_localization(client, version_id, promo_locale, promo_text=promo_text)
+        print(f"Промо-текст обновлён для {promo_locale}.")
+    elif promo_clear and promo_locale not in grouped_by_locale:
+        cpp_pages.ensure_localization(client, version_id, promo_locale, clear_promo=True)
+        print(f"Промо-текст очищен для {promo_locale}.")
 
     print("Заливка CPP завершена.")
     return 0
